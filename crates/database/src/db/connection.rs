@@ -139,10 +139,8 @@ impl<DB: Backend> Connection<DB> {
     #[doc(hidden)]
     pub async fn native_pool(&self) -> Result<sqlx::Pool<DB>> {
         let pools = self.entry.pools();
-        pools
-            .writer
-            .native_pool::<DB>(&self.entry, self.entry.config.write.as_ref())
-            .await
+        let owner = self.entry.pool_owner();
+        pools.writer.native_pool::<DB>(owner, owner.config.write.as_ref()).await
     }
 
     /// The reader's `SQLx` pool, for tests that watch pools open and close.
@@ -211,13 +209,14 @@ impl<DB: Backend> Connection<DB> {
     }
 
     async fn acquire_in(&self, pools: &Pools, side: Side<'_>) -> Result<Lease<DB>> {
-        let config = &self.entry.config;
+        let owner = self.entry.pool_owner();
+        let config = &owner.config;
         let (group, endpoint, state) = match (side, &pools.reader, &pools.outside_transaction) {
             (Side::Reader(state), Some(reader), _) => (reader, config.read.as_ref(), state),
             (_, _, Some(outside)) if self.outside_transaction => (outside, config.write.as_ref(), None),
             _ => (&pools.writer, config.write.as_ref(), None),
         };
-        group.acquire::<DB>(&self.entry, endpoint, state).await
+        group.acquire::<DB>(owner, endpoint, state).await
     }
 
     /// The open transaction level that this handle's queries join in the current task, if any.
@@ -230,7 +229,7 @@ impl<DB: Backend> Connection<DB> {
         if self.outside_transaction {
             return Ok(None);
         }
-        match super::callbacks::enclosing(self.entry.id) {
+        match super::callbacks::enclosing(self.entry.pool_owner().id) {
             Enclosing::Outside => Ok(None),
             Enclosing::Joins(frame) => Ok(Joined::from_frame(frame)),
             Enclosing::OtherTask => {

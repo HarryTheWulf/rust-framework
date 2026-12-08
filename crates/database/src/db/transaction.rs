@@ -190,7 +190,7 @@ impl<'c, DB: Backend> Transaction<'c, DB> {
             failed: Arc::clone(&pinned.failed),
             depth: pinned.depth,
         };
-        let frame = Frame::new(connection.entry.id, Box::new(handle), parent.as_ref());
+        let frame = Frame::new(connection.entry.pool_owner().id, Box::new(handle), parent.as_ref());
 
         // Locking the outer level fails while another branch of a `join!` holds a savepoint open.
         let begun = outer

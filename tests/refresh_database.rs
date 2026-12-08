@@ -89,6 +89,62 @@ fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Re
 }
 
 #[test]
+fn connections_to_the_same_sqlite_file_share_the_test_transaction() -> laravel::Result<()> {
+    use laravel::config::database::ConnectionConfig;
+
+    let root = TempDir::new("refresh-shared-connection");
+    let url = sqlite(&root);
+    let unrelated = format!("sqlite://{}", root.join("unrelated.sqlite").display());
+
+    for rows in 1..=2 {
+        test(async || {
+            let app = configure(&url)
+                .with_config({
+                    let url = url.clone();
+                    let unrelated = unrelated.clone();
+                    move |config, _| {
+                        config
+                            .database
+                            .connections
+                            .insert("read_only".into(), ConnectionConfig::new(url));
+                        config
+                            .database
+                            .connections
+                            .insert("unrelated".into(), ConnectionConfig::new(unrelated));
+                    }
+                })
+                .with_migrations(users())
+                .refresh_database()
+                .create();
+            let manager = app.resolve::<DatabaseManager>().await;
+            let primary = manager.default_connection()?;
+            let reader = manager.connection("read_only")?;
+            assert_eq!(reader.name(), "read_only");
+            for _ in 0..rows {
+                primary
+                    .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+                    .insert()
+                    .await?;
+            }
+            assert_eq!(
+                reader.query("SELECT COUNT(*) FROM users").scalar::<i64>().await?,
+                Some(rows)
+            );
+            assert!(
+                manager
+                    .connection("unrelated")?
+                    .query("SELECT COUNT(*) FROM users")
+                    .scalar::<i64>()
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn tests_that_run_at_the_same_time_get_databases_of_their_own() -> laravel::Result<()> {
     let root = TempDir::new("refresh-concurrent");
     let url = sqlite(&root);
