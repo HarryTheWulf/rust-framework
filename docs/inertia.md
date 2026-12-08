@@ -962,6 +962,8 @@ During local development, Vite renders your pages on demand. In production, buil
 
 If the SSR server is unreachable or a page fails to render, Laravel falls back to normal client-side rendering automatically.
 
+The production SSR server defaults to `http://127.0.0.1:13714`. Set `INERTIA_SSR_URL` to its base URL when the server runs on a different address.
+
 > [!NOTE]
 > If you deploy to [Laravel Cloud](https://laravel.com/cloud), Cloud can build and run your Inertia SSR server for you automatically with no extra server management.
 

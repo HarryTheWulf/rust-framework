@@ -11,6 +11,9 @@ pub struct Inertia {
     /// them. Otherwise, `bootstrap/ssr/app.js` renders them.
     #[env("INERTIA_SSR", default = false)]
     pub ssr: bool,
+    /// The production SSR server's base URL.
+    #[env("INERTIA_SSR_URL", default = "http://127.0.0.1:13714")]
+    pub ssr_url: String,
     /// Whether to record Inertia requests for DevTools in the local environment on loopback.
     #[env("INERTIA_DEVTOOLS_ENABLED", default = false)]
     pub devtools: bool,
