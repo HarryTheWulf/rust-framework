@@ -293,6 +293,32 @@ async fn ssr_head_elements_the_head_owns_are_dropped() {
 }
 
 #[tokio::test]
+async fn ssr_uses_the_configured_production_server_url() {
+    let ssr = crate::http_client::serve(axum::Router::new().route(
+        "/render",
+        post(|| async {
+            Json(json!({
+                "head": [],
+                "body": r#"<div id="app">Rendered by the configured server</div>"#,
+            }))
+        }),
+    ))
+    .await;
+    let root = TempDir::with_files(
+        "inertia-ssr-url",
+        &[("resources/views/app.html", ROOT_VIEW), ("bootstrap/ssr/app.js", "")],
+    );
+    let app = configure(&root, false)
+        .with_envs([("INERTIA_SSR", "true"), ("INERTIA_SSR_URL", ssr.as_str())])
+        .create();
+
+    app.get("/dashboard")
+        .await
+        .assert_ok()
+        .assert_see("Rendered by the configured server");
+}
+
+#[tokio::test]
 async fn head_in_a_root_view_is_a_template_error() {
     let root = TempDir::with_files(
         "head-inertia-head-call",
