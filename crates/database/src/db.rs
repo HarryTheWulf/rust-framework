@@ -136,6 +136,7 @@ struct Entry {
     config: ConnectionConfig,
     base_path: PathBuf,
     pools: Mutex<Arc<Pools>>,
+    test_pool_owner: OnceLock<Arc<Entry>>,
     diagnostics: Arc<Diagnostics>,
     global_diagnostics: Arc<Diagnostics>,
     lifecycle: Arc<Lifecycle>,
@@ -154,22 +155,32 @@ impl Entry {
     ) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+        let is_test = matches!(mode, Mode::Test { .. });
         let pools = Pools::new(mode, &config);
-        Arc::new(Self {
+        let entry = Arc::new(Self {
             id: id.unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             name,
             driver,
             config,
             base_path: manager.base_path.clone(),
             pools: Mutex::new(Arc::new(pools)),
+            test_pool_owner: OnceLock::new(),
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&manager.diagnostics),
             lifecycle: Arc::clone(&manager.lifecycle),
-        })
+        });
+        if is_test && let Some(refresh) = manager.refresh.get() {
+            refresh.share_pools(&entry);
+        }
+        entry
     }
 
     fn pools(&self) -> Arc<Pools> {
-        Arc::clone(&self.pools.lock().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.pool_owner().pools.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn pool_owner(&self) -> &Self {
+        self.test_pool_owner.get().map_or(self, Arc::as_ref)
     }
 
     /// Where writes go: a test's own database, the writer's first URL, or the connection's source.
@@ -195,7 +206,8 @@ impl Entry {
     }
 
     fn disconnect(&self) {
-        self.connect_with(self.pools().mode().clone());
+        let owner = self.pool_owner();
+        owner.connect_with(owner.pools().mode().clone());
     }
 
     /// Replace the pools with fresh ones that connect as `mode` says, and retire the old ones.

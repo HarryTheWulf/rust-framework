@@ -768,6 +768,7 @@ touch src/app.rs && cargo test
 
 Each test runs in a transaction that's never committed, so its changes disappear when the test ends. Keep these differences in mind:
 
+- Named connections to the same database share the default connection's test transaction and use its credentials, so they can see changes the test makes. This does not test the permissions of a different database user.
 - Auto-increment IDs keep counting from one test to the next, because a rollback doesn't reset them. Assert the IDs that your application returns, not fixed ones like `1`.
 - Create tables in migrations, not in tests. On MySQL, a statement like `CREATE TABLE` commits the transaction.
 - Rows that a test writes aren't visible to other processes, such as a queue worker you started yourself.

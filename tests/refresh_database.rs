@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel::config::Env;
+use laravel::config::database::ConnectionConfig;
 use laravel::db::{Connection, DatabaseManager, Migrations};
 use laravel::event::Event;
 use laravel::foundation::StartupError;
@@ -85,6 +86,71 @@ fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Re
 
     // This crate's tests compile with `cfg(test)`, so they get the copies for unit tests...
     assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+    Ok(())
+}
+
+#[test]
+fn connections_to_the_same_sqlite_file_share_the_test_transaction() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-shared-connection");
+    let url = sqlite(&root);
+    let unrelated = format!("sqlite://{}", root.join("unrelated.sqlite").display());
+
+    for rows in 1..=2 {
+        test(async || {
+            let app = configure(&url)
+                .with_config({
+                    let url = url.clone();
+                    let unrelated = unrelated.clone();
+                    move |config, _| {
+                        config
+                            .database
+                            .connections
+                            .insert("alias".into(), ConnectionConfig::new(url));
+                        config
+                            .database
+                            .connections
+                            .insert("unrelated".into(), ConnectionConfig::new(unrelated));
+                    }
+                })
+                .with_migrations(users())
+                .refresh_database()
+                .create();
+            let manager = app.resolve::<DatabaseManager>().await;
+            let primary = manager.default_connection()?;
+            let alias = manager.connection("alias")?;
+            assert_eq!(alias.name(), "alias");
+            for _ in 0..rows {
+                primary
+                    .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+                    .insert()
+                    .await?;
+            }
+            assert_eq!(
+                alias.query("SELECT COUNT(*) FROM users").scalar::<i64>().await?,
+                Some(rows)
+            );
+            let mut transaction = primary.begin().await?;
+            transaction
+                .scope(async |_| {
+                    assert_eq!(
+                        alias.query("SELECT COUNT(*) FROM users").scalar::<i64>().await?,
+                        Some(rows)
+                    );
+                    Ok(())
+                })
+                .await?;
+            transaction.rollback().await?;
+            assert!(
+                manager
+                    .connection("unrelated")?
+                    .query("SELECT COUNT(*) FROM users")
+                    .scalar::<i64>()
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 

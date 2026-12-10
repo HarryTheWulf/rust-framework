@@ -47,7 +47,7 @@ pub struct RefreshDatabase;
 
 /// The connection a test refreshes, and the slot it borrowed. An in-memory database has no slot.
 pub(in crate::db) struct Refresh {
-    connection: String,
+    connection: Arc<Entry>,
     slot: Option<Slot>,
     /// The seeders that have seeded the test's database: the slot's `seed_once` seeders, and the
     /// ones the test ran.
@@ -75,11 +75,23 @@ impl DatabaseManager {
 }
 
 impl Refresh {
+    /// Named connections to the same database share the default connection's test transaction.
+    /// A second physical connection, even to the same slot, couldn't see its uncommitted rows.
+    pub(in crate::db) fn share_pools(&self, entry: &Arc<Entry>) {
+        if self.slot.is_some()
+            && !Arc::ptr_eq(entry, &self.connection)
+            && let (Ok(database), Ok(primary)) = (Database::of(entry), Database::of(&self.connection))
+            && database.same_database(&primary)
+        {
+            entry.test_pool_owner.get_or_init(|| Arc::clone(&self.connection));
+        }
+    }
+
     /// How the connection named `name` connects. Every connection runs in the test's transaction,
     /// except an in-memory database, which each pool has its own of, so the test's queries and the
     /// ones outside its transaction must share one connection.
     pub(in crate::db) fn mode(&self, name: &str) -> Mode {
-        if name != self.connection {
+        if name != self.connection.name {
             return Mode::Test {
                 database: None,
                 pinned: true,
@@ -110,7 +122,7 @@ pub async fn refresh(
     };
     let slot = Slot::lease(&entry, migrations.unit_tests, seed.map(|seed| seed.name))?;
     let refresh = manager.refresh.get_or_init(|| Refresh {
-        connection: name,
+        connection: Arc::clone(&entry),
         slot,
         seeded: Mutex::default(),
     });
@@ -127,6 +139,7 @@ pub async fn refresh(
     };
     for entry in entries {
         entry.connect_with(refresh.mode(&entry.name));
+        refresh.share_pools(&entry);
     }
 
     let connection = Connection::new(Arc::clone(&entry));
@@ -373,6 +386,30 @@ impl Database {
                 let path = options.filename.clone();
                 Ok(Self::Sqlite(options, path))
             }
+        }
+    }
+
+    /// Whether these sources name the same database, regardless of credentials.
+    fn same_database(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(feature = "database-postgres")]
+            (Self::Postgres(left, left_name), Self::Postgres(right, right_name)) => {
+                left_name == right_name
+                    && left.port == right.port
+                    && left.socket == right.socket
+                    && (left.socket.is_some() || left.host == right.host)
+            }
+            #[cfg(feature = "database-mysql")]
+            (Self::MySql(left, _, left_name), Self::MySql(right, _, right_name)) => {
+                left_name == right_name
+                    && left.port == right.port
+                    && left.socket == right.socket
+                    && (left.socket.is_some() || left.host == right.host)
+            }
+            #[cfg(feature = "database-sqlite")]
+            (Self::Sqlite(_, left), Self::Sqlite(_, right)) => left == right,
+            #[allow(unreachable_patterns)]
+            _ => false,
         }
     }
 

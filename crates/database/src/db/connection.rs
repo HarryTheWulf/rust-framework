@@ -119,13 +119,14 @@ impl Connection {
     }
 
     async fn acquire_in(&self, pools: &Pools, side: Side<'_>) -> Result<Lease> {
-        let config = &self.entry.config;
+        let owner = self.entry.pool_owner();
+        let config = &owner.config;
         let (group, endpoint, state) = match (side, &pools.reader, &pools.outside_transaction) {
             (Side::Reader(state), Some(reader), _) => (reader, config.read.as_ref(), state),
             (_, _, Some(outside)) if self.outside_transaction => (outside, config.write.as_ref(), None),
             _ => (&pools.writer, config.write.as_ref(), None),
         };
-        group.acquire(&self.entry, endpoint, state).await
+        group.acquire(owner, endpoint, state).await
     }
 
     /// The open transaction level that this handle's queries join in the current task, if any.
@@ -133,7 +134,7 @@ impl Connection {
         if self.outside_transaction {
             return Ok(None);
         }
-        match super::callbacks::enclosing(self.entry.id) {
+        match super::callbacks::enclosing(self.entry.pool_owner().id) {
             Enclosing::Outside => Ok(None),
             Enclosing::Joins(frame) => Ok(Joined::from_frame(frame)),
             Enclosing::OtherTask => {
