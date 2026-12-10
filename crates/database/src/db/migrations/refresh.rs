@@ -47,7 +47,8 @@ pub struct RefreshDatabase;
 
 /// The connection a test refreshes, and the slot it borrowed. An in-memory database has no slot.
 pub(in crate::db) struct Refresh {
-    connection: Arc<Entry>,
+    connection: String,
+    owner: Arc<Mutex<Arc<Entry>>>,
     slot: Option<Slot>,
     /// The seeders that have seeded the test's database: the slot's `seed_once` seeders, and the
     /// ones the test ran.
@@ -75,15 +76,29 @@ impl DatabaseManager {
 }
 
 impl Refresh {
+    /// Wire a newly registered entry into the refreshed database: replace the primary owner when
+    /// the default connection itself is purged or re-registered, or share its pools when a named
+    /// connection targets the same database.
+    pub(in crate::db) fn attach(&self, entry: &Arc<Entry>) -> Option<Arc<Entry>> {
+        if entry.name == self.connection {
+            let mut owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+            return Some(std::mem::replace(&mut *owner, Arc::clone(entry)));
+        }
+        self.share_pools(entry);
+        None
+    }
+
     /// Named connections to the same database share the default connection's test transaction.
     /// A second physical connection, even to the same slot, couldn't see its uncommitted rows.
     pub(in crate::db) fn share_pools(&self, entry: &Arc<Entry>) {
-        if self.slot.is_some()
-            && !Arc::ptr_eq(entry, &self.connection)
-            && let (Ok(database), Ok(primary)) = (Database::of(entry), Database::of(&self.connection))
+        if self.slot.is_none() || entry.name == self.connection {
+            return;
+        }
+        let owner = Arc::clone(&self.owner.lock().unwrap_or_else(PoisonError::into_inner));
+        if let (Ok(database), Ok(primary)) = (Database::of(entry), Database::of(&owner))
             && database.same_database(&primary)
         {
-            entry.test_pool_owner.get_or_init(|| Arc::clone(&self.connection));
+            entry.test_pool_owner.get_or_init(|| Arc::clone(&self.owner));
         }
     }
 
@@ -91,7 +106,7 @@ impl Refresh {
     /// except an in-memory database, which each pool has its own of, so the test's queries and the
     /// ones outside its transaction must share one connection.
     pub(in crate::db) fn mode(&self, name: &str) -> Mode {
-        if name != self.connection.name {
+        if name != self.connection {
             return Mode::Test {
                 database: None,
                 pinned: true,
@@ -122,7 +137,8 @@ pub async fn refresh(
     };
     let slot = Slot::lease(&entry, migrations.unit_tests, seed.map(|seed| seed.name))?;
     let refresh = manager.refresh.get_or_init(|| Refresh {
-        connection: Arc::clone(&entry),
+        connection: name,
+        owner: Arc::new(Mutex::new(Arc::clone(&entry))),
         slot,
         seeded: Mutex::default(),
     });
@@ -397,18 +413,24 @@ impl Database {
                 left_name == right_name
                     && left.port == right.port
                     && left.socket == right.socket
-                    && (left.socket.is_some() || left.host == right.host)
+                    && (left.socket.is_some() || left.host.eq_ignore_ascii_case(&right.host))
             }
             #[cfg(feature = "database-mysql")]
             (Self::MySql(left, _, left_name), Self::MySql(right, _, right_name)) => {
                 left_name == right_name
-                    && left.port == right.port
                     && left.socket == right.socket
-                    && (left.socket.is_some() || left.host == right.host)
+                    && (left.socket.is_some()
+                        || (left.port == right.port && left.host.eq_ignore_ascii_case(&right.host)))
             }
             #[cfg(feature = "database-sqlite")]
-            (Self::Sqlite(_, left), Self::Sqlite(_, right)) => left == right,
-            #[allow(unreachable_patterns)]
+            (Self::Sqlite(left_options, left), Self::Sqlite(right_options, right)) => {
+                !left_options.in_memory && !right_options.in_memory && left == right
+            }
+            #[cfg(any(
+                all(feature = "database-postgres", feature = "database-mysql"),
+                all(feature = "database-postgres", feature = "database-sqlite"),
+                all(feature = "database-mysql", feature = "database-sqlite"),
+            ))]
             _ => false,
         }
     }
@@ -498,4 +520,100 @@ fn is_in_memory(entry: &Entry) -> bool {
     }
     let _ = entry;
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "database-postgres")]
+    #[test]
+    fn postgres_same_database_ignores_credentials_and_host_case() {
+        let primary = Database::Postgres(
+            PostgresOptions::new()
+                .host("LOCALHOST")
+                .port(5432)
+                .username("app")
+                .database("laravel"),
+            "laravel".into(),
+        );
+        let reader = Database::Postgres(
+            PostgresOptions::new()
+                .host("localhost")
+                .port(5432)
+                .username("readonly")
+                .database("laravel"),
+            "laravel".into(),
+        );
+        let other_port = Database::Postgres(
+            PostgresOptions::new().host("localhost").port(5433).database("laravel"),
+            "laravel".into(),
+        );
+        let socket_primary = Database::Postgres(
+            PostgresOptions::new()
+                .socket("/var/run/postgresql")
+                .port(5432)
+                .database("laravel"),
+            "laravel".into(),
+        );
+        let socket_other_port = Database::Postgres(
+            PostgresOptions::new()
+                .socket("/var/run/postgresql")
+                .port(5433)
+                .database("laravel"),
+            "laravel".into(),
+        );
+
+        assert!(primary.same_database(&reader));
+        assert!(!primary.same_database(&other_port));
+        assert!(!socket_primary.same_database(&socket_other_port));
+    }
+
+    #[cfg(feature = "database-mysql")]
+    #[test]
+    fn mysql_same_database_ignores_port_for_unix_sockets() {
+        let primary = Database::MySql(
+            MySqlOptions::new()
+                .socket("/var/run/mysqld/mysqld.sock")
+                .port(3306)
+                .database("laravel"),
+            false,
+            "laravel".into(),
+        );
+        let reader = Database::MySql(
+            MySqlOptions::new()
+                .socket("/var/run/mysqld/mysqld.sock")
+                .port(3307)
+                .username("readonly")
+                .database("laravel"),
+            false,
+            "laravel".into(),
+        );
+        let tcp_upper = Database::MySql(
+            MySqlOptions::new().host("DB.INTERNAL").database("laravel"),
+            false,
+            "laravel".into(),
+        );
+        let tcp_lower = Database::MySql(
+            MySqlOptions::new().host("db.internal").database("laravel"),
+            false,
+            "laravel".into(),
+        );
+
+        assert!(primary.same_database(&reader));
+        assert!(tcp_upper.same_database(&tcp_lower));
+        assert!(!primary.same_database(&tcp_lower));
+    }
+
+    #[cfg(feature = "database-sqlite")]
+    #[test]
+    fn sqlite_same_database_never_matches_in_memory_options() {
+        let file = std::path::PathBuf::from("/tmp/example.sqlite");
+        let on_disk = Database::Sqlite(SqliteOptions::new().filename(&file), file.clone());
+        let mut in_memory_opts = SqliteOptions::new();
+        in_memory_opts.filename = file.clone();
+        let in_memory = Database::Sqlite(in_memory_opts, file);
+
+        assert!(!on_disk.same_database(&in_memory));
+    }
 }

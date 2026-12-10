@@ -140,6 +140,26 @@ fn connections_to_the_same_sqlite_file_share_the_test_transaction() -> laravel::
                 })
                 .await?;
             transaction.rollback().await?;
+            let mut transaction = alias.begin().await?;
+            transaction
+                .scope(async |_| {
+                    assert_eq!(
+                        primary.query("SELECT COUNT(*) FROM users").scalar::<i64>().await?,
+                        Some(rows)
+                    );
+                    Ok(())
+                })
+                .await?;
+            transaction.rollback().await?;
+            manager.add_connection("late_alias", ConnectionConfig::new(url.clone()));
+            assert_eq!(
+                manager
+                    .connection("late_alias")?
+                    .query("SELECT COUNT(*) FROM users")
+                    .scalar::<i64>()
+                    .await?,
+                Some(rows)
+            );
             assert!(
                 manager
                     .connection("unrelated")?
@@ -147,6 +167,24 @@ fn connections_to_the_same_sqlite_file_share_the_test_transaction() -> laravel::
                     .scalar::<i64>()
                     .await
                     .is_err()
+            );
+            drop(primary);
+            manager.purge("primary");
+            let fresh_primary = manager.default_connection()?;
+            assert_eq!(
+                fresh_primary
+                    .query("SELECT COUNT(*) FROM users")
+                    .scalar::<i64>()
+                    .await?,
+                Some(0)
+            );
+            fresh_primary
+                .query("INSERT INTO users (email) VALUES ('after-purge@laravel.com')")
+                .insert()
+                .await?;
+            assert_eq!(
+                alias.query("SELECT COUNT(*) FROM users").scalar::<i64>().await?,
+                Some(1)
             );
             Ok(())
         })?;
@@ -484,6 +522,51 @@ fn postgres_cache_and_its_locks_work_inside_an_application_transaction() -> lara
             Ok(())
         })
         .await
+    });
+
+    drop_postgres_slots(&server, &name)?;
+    ran
+}
+
+#[cfg(feature = "database-postgres")]
+#[test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+fn postgres_connections_to_the_same_database_share_the_test_transaction() -> laravel::Result<()> {
+    let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "shared");
+    let url = format!("{server}/{name}");
+    let mut read_only = url::Url::parse(&url)?;
+    read_only.set_username("readonly").expect("postgres URL takes username");
+    read_only
+        .set_password(Some("wrong-password"))
+        .expect("postgres URL takes password");
+    let read_only = read_only.to_string();
+
+    let ran = test(async || {
+        let app = configure(&url)
+            .with_config({
+                let read_only = read_only.clone();
+                move |config, _| {
+                    config
+                        .database
+                        .connections
+                        .insert("read_only".into(), ConnectionConfig::new(read_only));
+                }
+            })
+            .with_migrations(users())
+            .refresh_database()
+            .create();
+        let manager = app.resolve::<DatabaseManager>().await;
+        let primary = manager.default_connection()?;
+        let reader = manager.connection("read_only")?;
+        primary
+            .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        assert_eq!(
+            reader.query("SELECT COUNT(*) FROM users").scalar::<i64>().await?,
+            Some(1)
+        );
+        Ok(())
     });
 
     drop_postgres_slots(&server, &name)?;

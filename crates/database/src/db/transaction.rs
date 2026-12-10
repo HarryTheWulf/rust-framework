@@ -157,7 +157,7 @@ impl<'c> Transaction<'c> {
             failed: Arc::clone(&pinned.failed),
             depth: pinned.depth,
         };
-        let frame = Frame::new(connection.entry.pool_owner().id, Box::new(handle), parent.as_ref());
+        let frame = Frame::new(connection.entry.transaction_id(), Box::new(handle), parent.as_ref());
 
         let begun = outer
             .lock()

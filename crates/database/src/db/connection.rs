@@ -120,6 +120,7 @@ impl Connection {
 
     async fn acquire_in(&self, pools: &Pools, side: Side<'_>) -> Result<Lease> {
         let owner = self.entry.pool_owner();
+        let owner = owner.as_deref().unwrap_or(&self.entry);
         let config = &owner.config;
         let (group, endpoint, state) = match (side, &pools.reader, &pools.outside_transaction) {
             (Side::Reader(state), Some(reader), _) => (reader, config.read.as_ref(), state),
@@ -134,7 +135,7 @@ impl Connection {
         if self.outside_transaction {
             return Ok(None);
         }
-        match super::callbacks::enclosing(self.entry.pool_owner().id) {
+        match super::callbacks::enclosing(self.entry.transaction_id()) {
             Enclosing::Outside => Ok(None),
             Enclosing::Joins(frame) => Ok(Joined::from_frame(frame)),
             Enclosing::OtherTask => {

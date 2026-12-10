@@ -136,7 +136,7 @@ struct Entry {
     config: ConnectionConfig,
     base_path: PathBuf,
     pools: Mutex<Arc<Pools>>,
-    test_pool_owner: OnceLock<Arc<Entry>>,
+    test_pool_owner: OnceLock<Arc<Mutex<Arc<Self>>>>,
     diagnostics: Arc<Diagnostics>,
     global_diagnostics: Arc<Diagnostics>,
     lifecycle: Arc<Lifecycle>,
@@ -155,9 +155,8 @@ impl Entry {
     ) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-        let is_test = matches!(mode, Mode::Test { .. });
         let pools = Pools::new(mode, &config);
-        let entry = Arc::new(Self {
+        Arc::new(Self {
             id: id.unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             name,
             driver,
@@ -168,19 +167,24 @@ impl Entry {
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&manager.diagnostics),
             lifecycle: Arc::clone(&manager.lifecycle),
-        });
-        if is_test && let Some(refresh) = manager.refresh.get() {
-            refresh.share_pools(&entry);
-        }
-        entry
+        })
     }
 
     fn pools(&self) -> Arc<Pools> {
-        Arc::clone(&self.pool_owner().pools.lock().unwrap_or_else(PoisonError::into_inner))
+        match self.pool_owner() {
+            Some(owner) => Arc::clone(&owner.pools.lock().unwrap_or_else(PoisonError::into_inner)),
+            None => Arc::clone(&self.pools.lock().unwrap_or_else(PoisonError::into_inner)),
+        }
     }
 
-    fn pool_owner(&self) -> &Self {
-        self.test_pool_owner.get().map_or(self, Arc::as_ref)
+    fn pool_owner(&self) -> Option<Arc<Self>> {
+        self.test_pool_owner
+            .get()
+            .map(|owner| Arc::clone(&owner.lock().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    fn transaction_id(&self) -> u64 {
+        self.pool_owner().map_or(self.id, |owner| owner.id)
     }
 
     /// Where writes go: a test's own database, the writer's first URL, or the connection's source.
@@ -207,6 +211,7 @@ impl Entry {
 
     fn disconnect(&self) {
         let owner = self.pool_owner();
+        let owner = owner.as_deref().unwrap_or(self);
         owner.connect_with(owner.pools().mode().clone());
     }
 
@@ -305,19 +310,27 @@ impl DatabaseManager {
 
         let name = name.into();
         let mode = self.mode(&name);
-        let old = {
+        let (old, previous_owner) = {
             let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
             let id = registry.connections.get(&name).map(Registered::id);
+            let mut previous_owner = None;
             let item = match DriverOptions::detect_driver(&config.source) {
-                Some(driver) => Registered::Ready(Entry::new(id, name.clone(), driver, config, self, mode)),
+                Some(driver) => {
+                    let entry = Entry::new(id, name.clone(), driver, config, self, mode);
+                    if let Some(refresh) = self.refresh.get() {
+                        previous_owner = refresh.attach(&entry);
+                    }
+                    Registered::Ready(entry)
+                }
                 None => Registered::Unsupported {
                     id: id.unwrap_or_else(|| NEXT_UNSUPPORTED_ID.fetch_add(1, Ordering::Relaxed)),
                     config: Box::new(config),
                 },
             };
-            registry.connections.insert(name, item)
+            (registry.connections.insert(name, item), previous_owner)
         };
         drop(old);
+        drop(previous_owner);
     }
 
     /// Set the default connection name for later lookups across the whole application.
@@ -446,14 +459,19 @@ impl DatabaseManager {
     /// Give later lookups of the connection new pools with the same configuration.
     pub fn purge(&self, name: &str) {
         let mode = self.mode(name);
-        let old = {
+        let (old, previous_owner) = {
             let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            registry.connections.get_mut(name).map(|item| {
+            let mut previous_owner = None;
+            let old = registry.connections.get_mut(name).map(|item| {
                 let id = item.id();
                 let config = item.config().clone();
                 let fresh = match DriverOptions::detect_driver(&config.source) {
                     Some(driver) => {
-                        Registered::Ready(Entry::new(Some(id), name.to_owned(), driver, config, self, mode))
+                        let entry = Entry::new(Some(id), name.to_owned(), driver, config, self, mode);
+                        if let Some(refresh) = self.refresh.get() {
+                            previous_owner = refresh.attach(&entry);
+                        }
+                        Registered::Ready(entry)
                     }
                     None => Registered::Unsupported {
                         id,
@@ -461,9 +479,11 @@ impl DatabaseManager {
                     },
                 };
                 std::mem::replace(item, fresh)
-            })
+            });
+            (old, previous_owner)
         };
         drop(old);
+        drop(previous_owner);
     }
 
     /// Unregister a connection, so later lookups of `name` fail.
